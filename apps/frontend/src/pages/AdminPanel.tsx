@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { ramApi } from "../api/ramApi";
 import { useAuth } from "../context/AuthContext";
 import type {
@@ -8,6 +8,8 @@ import type {
   FormFactor,
 } from "@ram-catalog/shared";
 import styles from "./AdminPanel.module.css";
+
+const ADMIN_ITEMS_PER_PAGE = 10;
 
 type TabType = "ram" | "manufacturer" | "type" | "formFactor" | "feature";
 
@@ -22,6 +24,14 @@ export interface FeatureDefinition {
   display_type: "boolean" | "text" | "select" | "multiselect" | "number";
   options?: string[];
   is_required?: boolean;
+}
+
+interface DeleteModalState {
+  isOpen: boolean;
+  id: number;
+  type: TabType;
+  itemName: string;
+  affectedModelsCount: number;
 }
 
 export default function AdminPanel() {
@@ -39,20 +49,25 @@ export default function AdminPanel() {
   const [formFactors, setFormFactors] = useState<FormFactor[]>([]);
   const [featureDefs, setFeatureDefs] = useState<FeatureDefinition[]>([]);
 
-  // Пошуковий рядок для фільтрації списків
+  // Пошуковий рядок та пагінація для списку моделей
   const [searchQuery, setSearchQuery] = useState("");
+  const [adminPage, setAdminPage] = useState(1);
   const [editingId, setEditingId] = useState<number | null>(null);
+
+  // Стан модального вікна підтвердження видалення
+  const [deleteModal, setDeleteModal] = useState<DeleteModalState | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
 
   const loadData = async () => {
     try {
       const [modRes, manRes, typeRes, formRes, defsRes] = await Promise.all([
-        ramApi.getModels(),
+        ramApi.getModels({ page: 1, limit: 1000 }),
         ramApi.getManufacturers(),
         ramApi.getMemoryTypes(),
         ramApi.getFormFactors(),
-        ramApi.getFeatureDefinitions(), // Оновлений запит довідника
+        ramApi.getFeatureDefinitions(),
       ]);
-      setModels(modRes);
+      setModels(modRes.items);
       setManufacturers(manRes);
       setMemoryTypes(typeRes);
       setFormFactors(formRes);
@@ -115,7 +130,6 @@ export default function AdminPanel() {
     setFeatureDefData(initialFeatureDef);
   };
 
-  // Перевірка на булевий тип зі старого формату даних
   const isFeaturePresent = (val: any) => {
     if (typeof val === "boolean") return val;
     if (typeof val === "string") {
@@ -148,7 +162,7 @@ export default function AdminPanel() {
       } else if (def?.display_type === "select" && def.options?.length) {
         updated[index].value = def.options[0];
       } else if (def?.display_type === "multiselect") {
-        updated[index].value = []; // Ініціалізуємо порожнім масивом
+        updated[index].value = [];
       } else {
         updated[index].value = "";
       }
@@ -159,7 +173,6 @@ export default function AdminPanel() {
     setRamData({ ...ramData, extraFeaturesList: updated });
   };
 
-  // Спеціальний обробник для чекбоксів всередині multiselect
   const handleMultiselectChange = (
     index: number,
     option: string,
@@ -423,9 +436,38 @@ export default function AdminPanel() {
     }
   };
 
-  const handleDelete = async (id: number, type: TabType) => {
-    if (!window.confirm("Ви дійсно хочете видалити цей запис?")) return;
-    if (!token) return;
+  // --- ВІДКРИТТЯ МОДАЛКИ ТА ПІДТВЕРДЖЕННЯ ВИДАЛЕННЯ ---
+  const openDeleteModal = (id: number, type: TabType, itemName: string) => {
+    let affectedCount = 0;
+
+    if (type === "manufacturer") {
+      affectedCount = models.filter((m) => m.manufacturer_id === id).length;
+    } else if (type === "type") {
+      affectedCount = models.filter((m) => m.type_id === id).length;
+    } else if (type === "formFactor") {
+      affectedCount = models.filter((m) => m.form_factor_id === id).length;
+    } else if (type === "feature") {
+      affectedCount = models.filter(
+        (m) =>
+          m.extra_features &&
+          Object.prototype.hasOwnProperty.call(m.extra_features, itemName),
+      ).length;
+    }
+
+    setDeleteModal({
+      isOpen: true,
+      id,
+      type,
+      itemName,
+      affectedModelsCount: affectedCount,
+    });
+  };
+
+  const confirmDelete = async () => {
+    if (!deleteModal || !token) return;
+    const { id, type } = deleteModal;
+
+    setIsDeleting(true);
     try {
       if (type === "ram") await ramApi.deleteModel(id, token);
       else if (type === "manufacturer")
@@ -436,18 +478,45 @@ export default function AdminPanel() {
         await ramApi.deleteFeatureDefinition(id, token);
 
       setStatus({ type: "success", message: "Запис успішно видалено!" });
+      if (editingId === id) resetForm();
       await loadData();
     } catch (err: any) {
       setStatus({ type: "error", message: err.message || "Помилка видалення" });
+    } finally {
+      setIsDeleting(false);
+      setDeleteModal(null);
     }
   };
 
-  // Фільтрація моделей за пошуковим запитом
-  const filteredModels = models.filter((m) =>
-    `${m.model_name} ${m.manufacturer_name}`
-      .toLowerCase()
-      .includes(searchQuery.toLowerCase()),
+  const filteredModels = useMemo(
+    () =>
+      models.filter((m) =>
+        `${m.model_name} ${m.manufacturer_name}`
+          .toLowerCase()
+          .includes(searchQuery.toLowerCase()),
+      ),
+    [models, searchQuery],
   );
+
+  const totalAdminPages = Math.max(
+    1,
+    Math.ceil(filteredModels.length / ADMIN_ITEMS_PER_PAGE),
+  );
+
+  useEffect(() => {
+    setAdminPage(1);
+  }, [searchQuery]);
+
+  useEffect(() => {
+    if (adminPage > totalAdminPages) {
+      setAdminPage(totalAdminPages);
+    }
+  }, [adminPage, totalAdminPages]);
+
+  const paginatedModels = useMemo(() => {
+    const startIndex = (adminPage - 1) * ADMIN_ITEMS_PER_PAGE;
+    return filteredModels.slice(startIndex, startIndex + ADMIN_ITEMS_PER_PAGE);
+  }, [filteredModels, adminPage]);
 
   return (
     <div className={styles.adminContainer}>
@@ -465,6 +534,7 @@ export default function AdminPanel() {
               setStatus(null);
               resetForm();
               setSearchQuery("");
+              setAdminPage(1);
             }}
           >
             {tab === "ram" && "Моделі ОЗП"}
@@ -855,7 +925,7 @@ export default function AdminPanel() {
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredModels.map((m) => (
+                  {paginatedModels.map((m) => (
                     <tr key={m.ram_id}>
                       <td>{m.manufacturer_name}</td>
                       <td>{m.model_name}</td>
@@ -901,7 +971,13 @@ export default function AdminPanel() {
                             Ред.
                           </button>
                           <button
-                            onClick={() => handleDelete(m.ram_id, "ram")}
+                            onClick={() =>
+                              openDeleteModal(
+                                m.ram_id,
+                                "ram",
+                                `${m.manufacturer_name} ${m.model_name}`,
+                              )
+                            }
                             className={styles.deleteBtn}
                           >
                             Вид.
@@ -913,6 +989,63 @@ export default function AdminPanel() {
                 </tbody>
               </table>
             </div>
+
+            {totalAdminPages > 1 && (
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  marginTop: "14px",
+                  paddingTop: "12px",
+                  borderTop: "1px solid #334155",
+                  fontSize: "0.9rem",
+                  color: "#cbd5e1",
+                }}
+              >
+                <button
+                  type="button"
+                  disabled={adminPage === 1}
+                  onClick={() => setAdminPage((p) => Math.max(1, p - 1))}
+                  style={{
+                    padding: "6px 12px",
+                    borderRadius: "6px",
+                    border: "1px solid #475569",
+                    backgroundColor: "#0f172a",
+                    color: "#f8fafc",
+                    cursor: adminPage === 1 ? "not-allowed" : "pointer",
+                    opacity: adminPage === 1 ? 0.5 : 1,
+                  }}
+                >
+                  ← Попередня
+                </button>
+
+                <span>
+                  Сторінка <strong>{adminPage}</strong> із{" "}
+                  <strong>{totalAdminPages}</strong>
+                </span>
+
+                <button
+                  type="button"
+                  disabled={adminPage === totalAdminPages}
+                  onClick={() =>
+                    setAdminPage((p) => Math.min(totalAdminPages, p + 1))
+                  }
+                  style={{
+                    padding: "6px 12px",
+                    borderRadius: "6px",
+                    border: "1px solid #475569",
+                    backgroundColor: "#0f172a",
+                    color: "#f8fafc",
+                    cursor:
+                      adminPage === totalAdminPages ? "not-allowed" : "pointer",
+                    opacity: adminPage === totalAdminPages ? 0.5 : 1,
+                  }}
+                >
+                  Наступна →
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -1043,7 +1176,11 @@ export default function AdminPanel() {
                           </button>
                           <button
                             onClick={() =>
-                              handleDelete(m.manufacturer_id, "manufacturer")
+                              openDeleteModal(
+                                m.manufacturer_id,
+                                "manufacturer",
+                                m.name,
+                              )
                             }
                             className={styles.deleteBtn}
                           >
@@ -1181,7 +1318,9 @@ export default function AdminPanel() {
                             Ред.
                           </button>
                           <button
-                            onClick={() => handleDelete(t.type_id, "type")}
+                            onClick={() =>
+                              openDeleteModal(t.type_id, "type", t.type_name)
+                            }
                             className={styles.deleteBtn}
                           >
                             Вид.
@@ -1306,7 +1445,11 @@ export default function AdminPanel() {
                           </button>
                           <button
                             onClick={() =>
-                              handleDelete(f.form_factor_id, "formFactor")
+                              openDeleteModal(
+                                f.form_factor_id,
+                                "formFactor",
+                                f.form_factor_name,
+                              )
                             }
                             className={styles.deleteBtn}
                           >
@@ -1323,7 +1466,7 @@ export default function AdminPanel() {
         </div>
       )}
 
-      {/* --- ВКЛАДКА ДОВІДНИКА ХАРАКТЕРИСТИК (НОВА) --- */}
+      {/* --- ВКЛАДКА ДОВІДНИКА ХАРАКТЕРИСТИК --- */}
       {activeTab === "feature" && (
         <div className={styles.splitLayout}>
           <div className={styles.formCard}>
@@ -1452,7 +1595,11 @@ export default function AdminPanel() {
                           <button
                             onClick={() =>
                               f.feature_id &&
-                              handleDelete(f.feature_id, "feature")
+                              openDeleteModal(
+                                f.feature_id,
+                                "feature",
+                                f.feature_name,
+                              )
                             }
                             className={styles.deleteBtn}
                           >
@@ -1464,6 +1611,119 @@ export default function AdminPanel() {
                   ))}
                 </tbody>
               </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* --- МОДАЛЬНЕ ВІКНО ПІДТВЕРДЖЕННЯ ВИДАЛЕННЯ --- */}
+      {deleteModal?.isOpen && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            backgroundColor: "rgba(15, 23, 42, 0.75)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            zIndex: 1000,
+            padding: "16px",
+          }}
+          onClick={() => !isDeleting && setDeleteModal(null)}
+        >
+          <div
+            style={{
+              backgroundColor: "#1e293b",
+              border: "1px solid #334155",
+              borderRadius: "12px",
+              padding: "24px",
+              maxWidth: "460px",
+              width: "100%",
+              color: "#f8fafc",
+              boxShadow: "0 20px 25px -5px rgba(0, 0, 0, 0.5)",
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 style={{ margin: "0 0 12px 0", fontSize: "1.25rem" }}>
+              Підтвердження видалення
+            </h3>
+
+            <p
+              style={{
+                margin: "0 0 16px 0",
+                color: "#cbd5e1",
+                lineHeight: 1.5,
+              }}
+            >
+              Ви дійсно хочете видалити запис{" "}
+              <strong style={{ color: "#ffffff" }}>
+                «{deleteModal.itemName}»
+              </strong>
+              ?
+            </p>
+
+            {deleteModal.affectedModelsCount > 0 && (
+              <div
+                style={{
+                  backgroundColor: "rgba(239, 68, 68, 0.15)",
+                  border: "1px solid #ef4444",
+                  borderRadius: "8px",
+                  padding: "12px 14px",
+                  marginBottom: "20px",
+                  color: "#fca5a5",
+                  fontSize: "0.92rem",
+                  lineHeight: 1.5,
+                }}
+              >
+                <strong>Увага!</strong> До цього довідника прив&apos;язано
+                моделей ОЗП:{" "}
+                <strong>{deleteModal.affectedModelsCount} шт.</strong>
+                <br />
+                {deleteModal.type === "feature"
+                  ? "Цей параметр використовується у зазначених моделях."
+                  : "Разом із цим записом будуть безповоротно видалені всі пов'язані моделі ОЗП!"}
+              </div>
+            )}
+
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "flex-end",
+                gap: "12px",
+              }}
+            >
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={() => setDeleteModal(null)}
+                style={{
+                  padding: "8px 16px",
+                  borderRadius: "8px",
+                  border: "1px solid #475569",
+                  backgroundColor: "transparent",
+                  color: "#e2e8f0",
+                  cursor: "pointer",
+                  fontWeight: 500,
+                }}
+              >
+                Скасувати
+              </button>
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={confirmDelete}
+                style={{
+                  padding: "8px 16px",
+                  borderRadius: "8px",
+                  border: "none",
+                  backgroundColor: "#ef4444",
+                  color: "#ffffff",
+                  cursor: "pointer",
+                  fontWeight: 600,
+                }}
+              >
+                {isDeleting ? "Видалення..." : "Видалити"}
+              </button>
             </div>
           </div>
         </div>

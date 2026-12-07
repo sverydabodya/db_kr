@@ -13,18 +13,52 @@ export class ManufacturerController {
     this.elasticService = new ElasticService();
   }
 
+  private async getFromCache<T>(key: string): Promise<T | null> {
+    if (!redisClient.isReady) return null;
+    try {
+      const cached = await redisClient.get(key);
+      return cached ? (JSON.parse(cached) as T) : null;
+    } catch (err: any) {
+      console.warn(`[Redis fallback GET] ${key}:`, err.message);
+      return null;
+    }
+  }
+
+  private async setToCache(
+    key: string,
+    value: unknown,
+    ttlSeconds = 3600,
+  ): Promise<void> {
+    if (!redisClient.isReady) return;
+    try {
+      await redisClient.setEx(key, ttlSeconds, JSON.stringify(value));
+    } catch (err: any) {
+      console.warn(`[Redis fallback SET] ${key}:`, err.message);
+    }
+  }
+
+  private async clearCache(): Promise<void> {
+    if (!redisClient.isReady) return;
+    try {
+      await redisClient.del(this.CACHE_KEY);
+      await redisClient.flushDb();
+    } catch (err: any) {
+      console.warn("[Redis fallback CLEAR]:", err.message);
+    }
+  }
+
   getAll = async (req: Request, res: Response) => {
     try {
-      const cachedData = await redisClient.get(this.CACHE_KEY);
+      const cachedData = await this.getFromCache(this.CACHE_KEY);
 
       if (cachedData) {
-        res.status(200).json(JSON.parse(cachedData));
+        res.status(200).json(cachedData);
         return;
       }
 
       const data = await this.manufacturerRepo.findAll();
 
-      await redisClient.setEx(this.CACHE_KEY, 3600, JSON.stringify(data));
+      await this.setToCache(this.CACHE_KEY, data, 3600);
 
       res.status(200).json(data);
     } catch (error: any) {
@@ -36,7 +70,7 @@ export class ManufacturerController {
     try {
       const id = Number(req.params.id);
 
-      if (isNaN(id)) {
+      if (!Number.isInteger(id) || id <= 0) {
         res.status(400).json({ error: "Невалідний ID виробника" });
         return;
       }
@@ -57,23 +91,30 @@ export class ManufacturerController {
   create = async (req: Request, res: Response) => {
     try {
       const data = req.body;
+      const name = typeof data.name === "string" ? data.name.trim() : "";
 
-      if (!data.name) {
+      if (!name) {
         res
           .status(400)
           .json({ error: "Назва виробника (name) є обов'язковою" });
         return;
       }
 
-      const newManufacturer = await this.manufacturerRepo.create(data);
+      const newManufacturer = await this.manufacturerRepo.create({
+        ...data,
+        name,
+      });
 
-      await redisClient.del(this.CACHE_KEY);
-      await redisClient.flushDb();
+      await this.clearCache();
 
       res.status(201).json(newManufacturer);
     } catch (error: any) {
       if (error.code === "23505") {
         res.status(409).json({ error: "Виробник з такою назвою вже існує" });
+        return;
+      }
+      if (error.code === "23514") {
+        res.status(400).json({ error: "Некоректні дані виробника" });
         return;
       }
       res.status(500).json({ error: error.message });
@@ -83,11 +124,23 @@ export class ManufacturerController {
   update = async (req: Request, res: Response) => {
     try {
       const id = Number(req.params.id);
-      const data = req.body;
+      const data = { ...req.body };
 
-      if (isNaN(id)) {
+      if (!Number.isInteger(id) || id <= 0) {
         res.status(400).json({ error: "Невалідний ID виробника" });
         return;
+      }
+
+      if (data.name !== undefined) {
+        const trimmedName =
+          typeof data.name === "string" ? data.name.trim() : "";
+        if (!trimmedName) {
+          res
+            .status(400)
+            .json({ error: "Назва виробника не може бути порожньою" });
+          return;
+        }
+        data.name = trimmedName;
       }
 
       const existingManufacturer = await this.manufacturerRepo.findById(id);
@@ -99,20 +152,23 @@ export class ManufacturerController {
 
       const updatedManufacturer = await this.manufacturerRepo.update(id, data);
 
-      if (data.name) {
+      if (data.name && updatedManufacturer) {
         await this.elasticService.updateVendorInElastic(
           id,
-          updatedManufacturer!.name,
+          updatedManufacturer.name,
         );
       }
 
-      await redisClient.del(this.CACHE_KEY);
-      await redisClient.flushDb();
+      await this.clearCache();
 
       res.status(200).json(updatedManufacturer);
     } catch (error: any) {
       if (error.code === "23505") {
         res.status(409).json({ error: "Виробник з такою назвою вже існує" });
+        return;
+      }
+      if (error.code === "23514") {
+        res.status(400).json({ error: "Некоректні дані виробника" });
         return;
       }
       res.status(500).json({ error: error.message });
@@ -123,7 +179,7 @@ export class ManufacturerController {
     try {
       const id = Number(req.params.id);
 
-      if (isNaN(id)) {
+      if (!Number.isInteger(id) || id <= 0) {
         res.status(400).json({ error: "Невалідний ID виробника" });
         return;
       }
@@ -137,8 +193,10 @@ export class ManufacturerController {
 
       const success = await this.manufacturerRepo.delete(id);
 
-      await redisClient.del(this.CACHE_KEY);
-      await redisClient.flushDb();
+      if (success) {
+        await this.elasticService.deleteByManufacturerId(id);
+        await this.clearCache();
+      }
 
       res.status(200).json({ success });
     } catch (error: any) {

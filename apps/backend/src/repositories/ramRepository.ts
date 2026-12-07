@@ -1,21 +1,13 @@
 import { pool } from "../config/db";
 import { RamModel } from "@ram-catalog/shared";
+import { PaginatedResponse } from "@ram-catalog/shared";
+import { RamFilterParams } from "@ram-catalog/shared";
 
-export interface RamFilterParams {
-  manufacturer_id?: number;
-  type_id?: number;
-  form_factor_id?: number;
-  min_capacity?: number;
-  min_frequency?: number;
-  has_rgb?: boolean;
-  profile?: string;
-  search?: string;
-}
 
 export class RamRepository {
   async findAll(): Promise<RamModel[]> {
     const query = `
-      SELECT 
+      SELECT
         r.*,
         m.name AS manufacturer_name,
         mt.type_name,
@@ -31,9 +23,48 @@ export class RamRepository {
     return rows;
   }
 
+  async findPaginated(
+    page = 1,
+    limit = 12,
+  ): Promise<PaginatedResponse<RamModel>> {
+    const safePage = Math.max(1, page);
+    const safeLimit = Math.min(100, Math.max(1, limit));
+    const offset = (safePage - 1) * safeLimit;
+
+    const countQuery = `SELECT COUNT(*)::int AS total FROM public.ram_models;`;
+    const dataQuery = `
+      SELECT
+        r.*,
+        m.name AS manufacturer_name,
+        mt.type_name,
+        ff.form_factor_name
+      FROM public.ram_models r
+      LEFT JOIN public.manufacturers m ON r.manufacturer_id = m.manufacturer_id
+      LEFT JOIN public.memory_types mt ON r.type_id = mt.type_id
+      LEFT JOIN public.form_factors ff ON r.form_factor_id = ff.form_factor_id
+      ORDER BY r.ram_id DESC
+      LIMIT $1 OFFSET $2;
+    `;
+
+    const [countResult, dataResult] = await Promise.all([
+      pool.query<{ total: number }>(countQuery),
+      pool.query<RamModel>(dataQuery, [safeLimit, offset]),
+    ]);
+
+    const total = countResult.rows[0]?.total ?? 0;
+
+    return {
+      items: dataResult.rows,
+      total,
+      page: safePage,
+      limit: safeLimit,
+      totalPages: Math.ceil(total / safeLimit),
+    };
+  }
+
   async findById(id: number): Promise<RamModel | null> {
     const query = `
-      SELECT 
+      SELECT
         r.*,
         m.name AS manufacturer_name,
         mt.type_name,
@@ -81,7 +112,7 @@ export class RamRepository {
   async update(id: number, data: Partial<RamModel>): Promise<RamModel | null> {
     const query = `
       UPDATE public.ram_models
-      SET 
+      SET
         manufacturer_id = COALESCE($1, manufacturer_id),
         type_id = COALESCE($2, type_id),
         form_factor_id = COALESCE($3, form_factor_id),
@@ -124,7 +155,7 @@ export class RamRepository {
     const query = `
     SELECT DISTINCT jsonb_object_keys(extra_features) AS feature_name
     FROM public.ram_models
-    WHERE extra_features IS NOT NULL 
+    WHERE extra_features IS NOT NULL
       AND extra_features != '{}'::jsonb;
   `;
 

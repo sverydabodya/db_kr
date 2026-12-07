@@ -5,6 +5,7 @@ import { connectRedis } from "./config/redis";
 import { connectElastic } from "./config/elastic";
 import { ElasticService } from "./services/elasticService";
 import MainRouter from "./routes";
+import { trimBody } from "./middlewares/trimStrings";
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -17,6 +18,7 @@ app.use(
   }),
 );
 app.use(express.json());
+app.use(trimBody);
 
 app.use("/api", MainRouter);
 

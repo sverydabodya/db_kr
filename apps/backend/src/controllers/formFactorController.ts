@@ -13,18 +13,52 @@ export class FormFactorController {
     this.elasticService = new ElasticService();
   }
 
+  private async getFromCache<T>(key: string): Promise<T | null> {
+    if (!redisClient.isReady) return null;
+    try {
+      const cached = await redisClient.get(key);
+      return cached ? (JSON.parse(cached) as T) : null;
+    } catch (err: any) {
+      console.warn(`[Redis fallback GET] ${key}:`, err.message);
+      return null;
+    }
+  }
+
+  private async setToCache(
+    key: string,
+    value: unknown,
+    ttlSeconds = 3600,
+  ): Promise<void> {
+    if (!redisClient.isReady) return;
+    try {
+      await redisClient.setEx(key, ttlSeconds, JSON.stringify(value));
+    } catch (err: any) {
+      console.warn(`[Redis fallback SET] ${key}:`, err.message);
+    }
+  }
+
+  private async clearCache(): Promise<void> {
+    if (!redisClient.isReady) return;
+    try {
+      await redisClient.del(this.CACHE_KEY);
+      await redisClient.flushDb();
+    } catch (err: any) {
+      console.warn("[Redis fallback CLEAR]:", err.message);
+    }
+  }
+
   getAll = async (req: Request, res: Response) => {
     try {
-      const cachedData = await redisClient.get(this.CACHE_KEY);
+      const cachedData = await this.getFromCache(this.CACHE_KEY);
 
       if (cachedData) {
-        res.status(200).json(JSON.parse(cachedData));
+        res.status(200).json(cachedData);
         return;
       }
 
       const data = await this.formFactorRepo.findAll();
 
-      await redisClient.setEx(this.CACHE_KEY, 3600, JSON.stringify(data));
+      await this.setToCache(this.CACHE_KEY, data, 3600);
 
       res.status(200).json(data);
     } catch (error: any) {
@@ -36,7 +70,7 @@ export class FormFactorController {
     try {
       const id = Number(req.params.id);
 
-      if (isNaN(id)) {
+      if (!Number.isInteger(id) || id <= 0) {
         res.status(400).json({ error: "Невалідний ID формфактора" });
         return;
       }
@@ -57,23 +91,33 @@ export class FormFactorController {
   create = async (req: Request, res: Response) => {
     try {
       const data = req.body;
+      const formFactorName =
+        typeof data.form_factor_name === "string"
+          ? data.form_factor_name.trim()
+          : "";
 
-      if (!data.form_factor_name) {
+      if (!formFactorName) {
         res.status(400).json({
           error: "Назва формфактора (form_factor_name) є обов'язковою",
         });
         return;
       }
 
-      const newFormFactor = await this.formFactorRepo.create(data);
+      const newFormFactor = await this.formFactorRepo.create({
+        ...data,
+        form_factor_name: formFactorName,
+      });
 
-      await redisClient.del(this.CACHE_KEY);
-      await redisClient.flushDb();
+      await this.clearCache();
 
       res.status(201).json(newFormFactor);
     } catch (error: any) {
       if (error.code === "23505") {
         res.status(409).json({ error: "Такий формфактор вже існує" });
+        return;
+      }
+      if (error.code === "23514") {
+        res.status(400).json({ error: "Некоректні дані формфактора" });
         return;
       }
       res.status(500).json({ error: error.message });
@@ -83,11 +127,25 @@ export class FormFactorController {
   update = async (req: Request, res: Response) => {
     try {
       const id = Number(req.params.id);
-      const data = req.body;
+      const data = { ...req.body };
 
-      if (isNaN(id)) {
+      if (!Number.isInteger(id) || id <= 0) {
         res.status(400).json({ error: "Невалідний ID формфактора" });
         return;
+      }
+
+      if (data.form_factor_name !== undefined) {
+        const trimmedName =
+          typeof data.form_factor_name === "string"
+            ? data.form_factor_name.trim()
+            : "";
+        if (!trimmedName) {
+          res
+            .status(400)
+            .json({ error: "Назва формфактора не може бути порожньою" });
+          return;
+        }
+        data.form_factor_name = trimmedName;
       }
 
       const existingFormFactor = await this.formFactorRepo.findById(id);
@@ -99,20 +157,23 @@ export class FormFactorController {
 
       const updatedFormFactor = await this.formFactorRepo.update(id, data);
 
-      if (data.form_factor_name) {
+      if (data.form_factor_name && updatedFormFactor) {
         await this.elasticService.updateFormFactorInElastic(
           id,
-          updatedFormFactor!.form_factor_name,
+          updatedFormFactor.form_factor_name,
         );
       }
 
-      await redisClient.del(this.CACHE_KEY);
-      await redisClient.flushDb();
+      await this.clearCache();
 
       res.status(200).json(updatedFormFactor);
     } catch (error: any) {
       if (error.code === "23505") {
         res.status(409).json({ error: "Такий формфактор вже існує" });
+        return;
+      }
+      if (error.code === "23514") {
+        res.status(400).json({ error: "Некоректні дані формфактора" });
         return;
       }
       res.status(500).json({ error: error.message });
@@ -123,7 +184,7 @@ export class FormFactorController {
     try {
       const id = Number(req.params.id);
 
-      if (isNaN(id)) {
+      if (!Number.isInteger(id) || id <= 0) {
         res.status(400).json({ error: "Невалідний ID формфактора" });
         return;
       }
@@ -137,8 +198,10 @@ export class FormFactorController {
 
       const success = await this.formFactorRepo.delete(id);
 
-      await redisClient.del(this.CACHE_KEY);
-      await redisClient.flushDb();
+      if (success) {
+        await this.elasticService.deleteByFormFactorId(id);
+        await this.clearCache();
+      }
 
       res.status(200).json({ success });
     } catch (error: any) {

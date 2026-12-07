@@ -7,27 +7,60 @@ import type {
 
 const API_PREFIX = "/api";
 
+export interface RamFilters {
+  manufacturer_ids?: number[];
+  type_ids?: number[];
+  form_factor_ids?: number[];
+  capacities?: number[];
+  frequencies?: number[];
+  cas_latencies?: number[];
+  bool_features?: string[];
+  extra_features?: Record<string, string[]>;
+  search?: string;
+  page?: number;
+  limit?: number;
+}
+
+export interface PaginatedResponse<T> {
+  items: T[];
+  total: number;
+  page: number;
+  limit: number;
+  totalPages: number;
+}
+
 export const ramApi = {
   // --- GET ЗАПИТИ (ОТРИМАННЯ ДАНИХ) ---
 
-  getModels: async (filters?: {
-    manufacturer_id?: number;
-    type_id?: number;
-    form_factor_id?: number;
-    min_capacity?: number;
-    min_frequency?: number;
-    has_rgb?: boolean;
-    profile?: string;
-    search?: string;
-  }): Promise<RamModel[]> => {
+  getModels: async (
+    filters?: RamFilters,
+  ): Promise<PaginatedResponse<RamModel>> => {
     const params = new URLSearchParams();
 
     if (filters) {
-      Object.entries(filters).forEach(([key, value]) => {
-        if (value !== undefined && value !== "") {
-          params.append(key, String(value));
-        }
-      });
+      if (filters.page) params.append("page", String(filters.page));
+      if (filters.limit) params.append("limit", String(filters.limit));
+      if (filters.search?.trim()) params.append("search", filters.search.trim());
+      if (filters.manufacturer_ids?.length)
+        params.append("manufacturer_ids", filters.manufacturer_ids.join(","));
+      if (filters.type_ids?.length)
+        params.append("type_ids", filters.type_ids.join(","));
+      if (filters.form_factor_ids?.length)
+        params.append("form_factor_ids", filters.form_factor_ids.join(","));
+      if (filters.capacities?.length)
+        params.append("capacities", filters.capacities.join(","));
+      if (filters.frequencies?.length)
+        params.append("frequencies", filters.frequencies.join(","));
+      if (filters.cas_latencies?.length)
+        params.append("cas_latencies", filters.cas_latencies.join(","));
+      if (filters.bool_features?.length)
+        params.append("bool_features", filters.bool_features.join(","));
+      if (
+        filters.extra_features &&
+        Object.keys(filters.extra_features).length > 0
+      ) {
+        params.append("extra_features", JSON.stringify(filters.extra_features));
+      }
     }
 
     const queryStr = params.toString() ? `?${params.toString()}` : "";
@@ -302,8 +335,9 @@ export const ramApi = {
     }
     return { success: true, message: "Формфактор успішно видалено!" };
   },
+
   getFeatureDefinitions: async () => {
-    const res = await fetch(`${API_PREFIX}/features`); // Відповідає вашому роутеру (FeatureRouter.get("/"))
+    const res = await fetch(`${API_PREFIX}/features`);
     if (!res.ok)
       throw new Error("Помилка завантаження довідника характеристик");
     return res.json();

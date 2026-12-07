@@ -9,6 +9,8 @@ import type {
 } from "@ram-catalog/shared";
 import styles from "./Catalog.module.css";
 
+const ITEMS_PER_PAGE = 12;
+
 const ChevronIcon = () => (
   <svg className={styles.arrowIcon} width="20" height="20" viewBox="0 0 24 24">
     <path d="M6.293 9.293a1 1 0 0 1 1.414 0L12 13.586l4.293-4.293a1 1 0 1 1 1.414 1.414l-5 5a1 1 0 0 1-1.414 0l-5-5a1 1 0 0 1 0-1.414z" />
@@ -23,9 +25,13 @@ export interface FeatureDefinition {
 }
 
 export default function Catalog() {
-  const [allModels, setAllModels] = useState<RamModel[]>([]);
+  const [facetModels, setFacetModels] = useState<RamModel[]>([]);
   const [displayModels, setDisplayModels] = useState<RamModel[]>([]);
   const [featureDefs, setFeatureDefs] = useState<FeatureDefinition[]>([]);
+
+  const [currentPage, setCurrentPage] = useState(1);
+  const [totalPages, setTotalPages] = useState(1);
+  const [totalItems, setTotalItems] = useState(0);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -40,116 +46,185 @@ export default function Catalog() {
   const [selectedFrequencies, setSelectedFrequencies] = useState<number[]>([]);
   const [selectedCas, setSelectedCas] = useState<number[]>([]);
 
-  // Для значень з множинним вибором (селекти, тексти, числа)
   const [selectedExtraFeatures, setSelectedExtraFeatures] = useState<
     Record<string, string[]>
   >({});
-
-  // Для булевих характеристик (чекбокси "наявності")
   const [selectedBoolFeatures, setSelectedBoolFeatures] = useState<string[]>(
     [],
   );
 
-  // Стейти для довідників
   const [manufacturers, setManufacturers] = useState<Manufacturer[]>([]);
   const [memoryTypes, setMemoryTypes] = useState<MemoryType[]>([]);
   const [formFactors, setFormFactors] = useState<FormFactor[]>([]);
 
+  // Початкове завантаження довідників, першої сторінки та даних для побудови фільтрів
   useEffect(() => {
     const fetchInitialData = async () => {
       try {
-        const [modelsData, mfrsData, typesData, formsData, defsData] =
-          await Promise.all([
-            ramApi.getModels(),
-            ramApi.getManufacturers(),
-            ramApi.getMemoryTypes(),
-            ramApi.getFormFactors(),
-            ramApi.getFeatureDefinitions().catch(() => []), // Якщо довідник ще не готовий, повертаємо пустий масив
-          ]);
+        setLoading(true);
+        const [
+          firstPageData,
+          allForFacetsData,
+          mfrsData,
+          typesData,
+          formsData,
+          defsData,
+        ] = await Promise.all([
+          ramApi.getModels({ page: 1, limit: ITEMS_PER_PAGE }),
+          ramApi.getModels({ page: 1, limit: 1000 }),
+          ramApi.getManufacturers(),
+          ramApi.getMemoryTypes(),
+          ramApi.getFormFactors(),
+          ramApi.getFeatureDefinitions().catch(() => []),
+        ]);
 
-        setAllModels(modelsData);
+        setDisplayModels(firstPageData.items);
+        setTotalPages(firstPageData.totalPages);
+        setTotalItems(firstPageData.total);
+        setFacetModels(allForFacetsData.items);
         setManufacturers(mfrsData);
         setMemoryTypes(typesData);
         setFormFactors(formsData);
         setFeatureDefs(defsData);
-
-        if (searchTerm.trim() === "") {
-          setDisplayModels(modelsData);
-        }
+        setError(null);
       } catch (err: any) {
         setError(err.message || "Помилка завантаження каталогу");
+      } finally {
+        setLoading(false);
       }
     };
     fetchInitialData();
   }, []);
 
+  const hasActiveFilters = useMemo(() => {
+    return (
+      searchTerm.trim() !== "" ||
+      selectedManufacturers.length > 0 ||
+      selectedTypes.length > 0 ||
+      selectedFormFactors.length > 0 ||
+      selectedCapacities.length > 0 ||
+      selectedFrequencies.length > 0 ||
+      selectedCas.length > 0 ||
+      Object.keys(selectedExtraFeatures).length > 0 ||
+      selectedBoolFeatures.length > 0
+    );
+  }, [
+    searchTerm,
+    selectedManufacturers,
+    selectedTypes,
+    selectedFormFactors,
+    selectedCapacities,
+    selectedFrequencies,
+    selectedCas,
+    selectedExtraFeatures,
+    selectedBoolFeatures,
+  ]);
+
+  // Скидання на 1-шу сторінку при зміні будь-якого фільтра або пошуку
   useEffect(() => {
-    const fetchSearchData = async () => {
+    setCurrentPage(1);
+  }, [
+    searchTerm,
+    selectedManufacturers,
+    selectedTypes,
+    selectedFormFactors,
+    selectedCapacities,
+    selectedFrequencies,
+    selectedCas,
+    selectedExtraFeatures,
+    selectedBoolFeatures,
+  ]);
+
+  // --- СЕРВЕРНИЙ ПОШУК, ФІЛЬТРАЦІЯ ТА ПАГІНАЦІЯ ---
+  useEffect(() => {
+    if (facetModels.length === 0) return;
+
+    const fetchPageData = async () => {
       try {
         setLoading(true);
-        if (searchTerm.trim() === "") {
-          setDisplayModels(allModels);
-        } else {
-          const data = await ramApi.getModels({ search: searchTerm.trim() });
-          setDisplayModels(data);
-        }
+        const data = await ramApi.getModels({
+          search: searchTerm,
+          manufacturer_ids: selectedManufacturers,
+          type_ids: selectedTypes,
+          form_factor_ids: selectedFormFactors,
+          capacities: selectedCapacities,
+          frequencies: selectedFrequencies,
+          cas_latencies: selectedCas,
+          bool_features: selectedBoolFeatures,
+          extra_features: selectedExtraFeatures,
+          page: currentPage,
+          limit: ITEMS_PER_PAGE,
+        });
+
+        setDisplayModels(data.items);
+        setTotalPages(data.totalPages);
+        setTotalItems(data.total);
         setError(null);
       } catch (err: any) {
-        setError(err.message || "Помилка пошуку");
+        setError(err.message || "Помилка пошуку та фільтрації");
       } finally {
         setLoading(false);
       }
     };
 
     const timer = setTimeout(() => {
-      if (allModels.length > 0) {
-        fetchSearchData();
-      }
+      fetchPageData();
     }, 300);
 
     return () => clearTimeout(timer);
-  }, [searchTerm, allModels]);
+  }, [
+    searchTerm,
+    selectedManufacturers,
+    selectedTypes,
+    selectedFormFactors,
+    selectedCapacities,
+    selectedFrequencies,
+    selectedCas,
+    selectedExtraFeatures,
+    selectedBoolFeatures,
+    currentPage,
+    facetModels.length,
+  ]);
 
   // --- БАЗОВІ ФІЛЬТРИ ---
   const availableCapacities = useMemo(
     () =>
-      Array.from(new Set(allModels.map((m) => m.capacity_gb))).sort(
+      Array.from(new Set(facetModels.map((m) => m.capacity_gb))).sort(
         (a, b) => a - b,
       ),
-    [allModels],
+    [facetModels],
   );
 
   const availableFrequencies = useMemo(
     () =>
-      Array.from(new Set(allModels.map((m) => m.frequency_mhz))).sort(
+      Array.from(new Set(facetModels.map((m) => m.frequency_mhz))).sort(
         (a, b) => a - b,
       ),
-    [allModels],
+    [facetModels],
   );
 
   const availableCas = useMemo(
     () =>
       Array.from(
         new Set(
-          allModels
+          facetModels
             .filter((m) => m.cas_latency != null)
             .map((m) => m.cas_latency as number),
         ),
       ).sort((a, b) => a - b),
-    [allModels],
+    [facetModels],
   );
 
-  // --- ЗБИРАННЯ БУЛЕВИХ ХАРАКТЕРИСТИК (на основі довідника featureDefs) ---
+  // --- ЗБИРАННЯ БУЛЕВИХ ХАРАКТЕРИСТИК ---
   const availableBoolFeatures = useMemo(() => {
     const keysSet = new Set<string>();
     const boolDefNames = featureDefs
       .filter((d) => d.display_type === "boolean")
       .map((d) => d.feature_name);
 
-    allModels.forEach((model) => {
+    facetModels.forEach((model) => {
       if (model.extra_features && typeof model.extra_features === "object") {
         Object.entries(model.extra_features).forEach(([key, val]) => {
-          // Враховуємо старий формат ("Є") і новий (true), або якщо характеристика є булевою в довіднику
           if (
             val === "Є" ||
             val === true ||
@@ -161,7 +236,7 @@ export default function Catalog() {
       }
     });
     return Array.from(keysSet).sort();
-  }, [allModels, featureDefs]);
+  }, [facetModels, featureDefs]);
 
   // --- ЗБИРАННЯ ІНШИХ ДИНАМІЧНИХ ЗНАЧЕНЬ ---
   const dynamicFeatureMap = useMemo(() => {
@@ -170,10 +245,9 @@ export default function Catalog() {
       .filter((d) => d.display_type === "boolean")
       .map((d) => d.feature_name);
 
-    allModels.forEach((model) => {
+    facetModels.forEach((model) => {
       if (model.extra_features && typeof model.extra_features === "object") {
         Object.entries(model.extra_features).forEach(([key, val]) => {
-          // Пропускаємо булеві значення, порожні значення та false
           if (
             val === "Є" ||
             val === true ||
@@ -210,7 +284,7 @@ export default function Catalog() {
     });
 
     return result;
-  }, [allModels, featureDefs]);
+  }, [facetModels, featureDefs]);
 
   // --- ОБРОБНИКИ КЛІКІВ ---
   const toggleFilter = <T,>(
@@ -242,73 +316,6 @@ export default function Catalog() {
     });
   };
 
-  // --- ФІЛЬТРАЦІЯ МОДЕЛЕЙ ---
-  const filteredModels = useMemo(() => {
-    return displayModels.filter((model) => {
-      const matchesBrand =
-        selectedManufacturers.length === 0 ||
-        selectedManufacturers.includes(model.manufacturer_id);
-      const matchesType =
-        selectedTypes.length === 0 || selectedTypes.includes(model.type_id);
-      const matchesForm =
-        selectedFormFactors.length === 0 ||
-        selectedFormFactors.includes(model.form_factor_id);
-      const matchesCap =
-        selectedCapacities.length === 0 ||
-        selectedCapacities.includes(model.capacity_gb);
-      const matchesFreq =
-        selectedFrequencies.length === 0 ||
-        selectedFrequencies.includes(model.frequency_mhz);
-      const matchesCas =
-        selectedCas.length === 0 ||
-        (model.cas_latency != null && selectedCas.includes(model.cas_latency));
-
-      // Динамічні фільтри (мультиселект/текст)
-      const matchesExtra = Object.entries(selectedExtraFeatures).every(
-        ([key, selectedValues]) => {
-          if (selectedValues.length === 0) return true;
-          const modelVal = model.extra_features?.[key];
-          if (modelVal === undefined || modelVal === null || modelVal === false)
-            return false;
-
-          if (Array.isArray(modelVal)) {
-            return selectedValues.some((sv) =>
-              modelVal.map(String).includes(sv),
-            );
-          }
-          return selectedValues.includes(String(modelVal));
-        },
-      );
-
-      // Булеві характеристики (чекбокси)
-      const matchesBools = selectedBoolFeatures.every((feat) => {
-        const val = model.extra_features?.[feat];
-        return val === "Є" || val === true || val === "Так";
-      });
-
-      return (
-        matchesBrand &&
-        matchesType &&
-        matchesForm &&
-        matchesCap &&
-        matchesFreq &&
-        matchesCas &&
-        matchesExtra &&
-        matchesBools
-      );
-    });
-  }, [
-    displayModels,
-    selectedManufacturers,
-    selectedTypes,
-    selectedFormFactors,
-    selectedCapacities,
-    selectedFrequencies,
-    selectedCas,
-    selectedExtraFeatures,
-    selectedBoolFeatures,
-  ]);
-
   const handleResetFilters = () => {
     setSearchTerm("");
     setSelectedManufacturers([]);
@@ -319,31 +326,14 @@ export default function Catalog() {
     setSelectedCas([]);
     setSelectedExtraFeatures({});
     setSelectedBoolFeatures([]);
+    setCurrentPage(1);
   };
 
-  const hasActiveFilters = useMemo(() => {
-    return (
-      searchTerm.trim() !== "" ||
-      selectedManufacturers.length > 0 ||
-      selectedTypes.length > 0 ||
-      selectedFormFactors.length > 0 ||
-      selectedCapacities.length > 0 ||
-      selectedFrequencies.length > 0 ||
-      selectedCas.length > 0 ||
-      Object.keys(selectedExtraFeatures).length > 0 ||
-      selectedBoolFeatures.length > 0
-    );
-  }, [
-    searchTerm,
-    selectedManufacturers,
-    selectedTypes,
-    selectedFormFactors,
-    selectedCapacities,
-    selectedFrequencies,
-    selectedCas,
-    selectedExtraFeatures,
-    selectedBoolFeatures,
-  ]);
+  const handlePageChange = (page: number) => {
+    if (page < 1 || page > totalPages || page === currentPage) return;
+    setCurrentPage(page);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
 
   return (
     <div>
@@ -566,7 +556,7 @@ export default function Catalog() {
             </details>
           )}
 
-          {/* --- ІНШІ ДИНАМІЧНІ ФІЛЬТРИ (Профілі, напруга, таймінги тощо) --- */}
+          {/* --- ІНШІ ДИНАМІЧНІ ФІЛЬТРИ --- */}
           {Object.entries(dynamicFeatureMap).map(([key, values]) => {
             const selectedArr = selectedExtraFeatures[key] || [];
 
@@ -605,8 +595,21 @@ export default function Catalog() {
                 transition: "opacity 0.2s ease",
               }}
             >
+              {totalItems > 0 && (
+                <div
+                  style={{
+                    marginBottom: "14px",
+                    color: "#94a3b8",
+                    fontSize: "0.9rem",
+                  }}
+                >
+                  Знайдено моделей: {totalItems} (сторінка {currentPage} із{" "}
+                  {totalPages})
+                </div>
+              )}
+
               <div className={styles.gridContainer}>
-                {filteredModels.map((model) => (
+                {displayModels.map((model) => (
                   <div key={model.ram_id} className={styles.card}>
                     <div
                       style={{
@@ -625,7 +628,7 @@ export default function Catalog() {
                       {model.image_url ? (
                         <img
                           src={model.image_url}
-                          alt={`${model.manufacturer_name} ${model.model_name}`}
+                          alt={`${model.model_name}`}
                           style={{
                             width: "100%",
                             height: "100%",
@@ -639,10 +642,11 @@ export default function Catalog() {
                       )}
                     </div>
 
-                    <h3 className={styles.cardTitle}>
-                      {model.manufacturer_name} {model.model_name}
-                    </h3>
+                    <h3 className={styles.cardTitle}>{model.model_name}</h3>
                     <ul className={styles.cardList}>
+                      <li>
+                        <strong>Виробник:</strong> {model.manufacturer_name}
+                      </li>
                       <li>
                         <strong>Тип:</strong> {model.type_name}
                       </li>
@@ -661,7 +665,6 @@ export default function Catalog() {
                         </li>
                       )}
 
-                      {/* Виведення до 3 додаткових характеристик з бази */}
                       {model.extra_features &&
                         Object.entries(model.extra_features)
                           .filter(
@@ -696,9 +699,47 @@ export default function Catalog() {
                 ))}
               </div>
 
-              {filteredModels.length === 0 && !loading && (
+              {displayModels.length === 0 && !loading && (
                 <div className={styles.noResults}>
                   За обраними фільтрами моделей не знайдено.
+                </div>
+              )}
+
+              {totalPages > 1 && (
+                <div className={styles.paginationWrapper}>
+                  <button
+                    type="button"
+                    onClick={() => handlePageChange(currentPage - 1)}
+                    disabled={currentPage === 1}
+                    className={styles.pageBtn}
+                  >
+                    ← Попередня
+                  </button>
+
+                  <div className={styles.pageNumbers}>
+                    {Array.from(
+                      { length: totalPages },
+                      (_, idx) => idx + 1,
+                    ).map((page) => (
+                      <button
+                        key={page}
+                        type="button"
+                        onClick={() => handlePageChange(page)}
+                        className={`${styles.pageBtn} ${currentPage === page ? styles.activePage : ""}`}
+                      >
+                        {page}
+                      </button>
+                    ))}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => handlePageChange(currentPage + 1)}
+                    disabled={currentPage === totalPages}
+                    className={styles.pageBtn}
+                  >
+                    Наступна →
+                  </button>
                 </div>
               )}
             </div>
